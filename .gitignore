@@ -1,0 +1,7 @@
+.env
+.build/
+.cache/
+compile_commands.json
+*.cpp
+*.hpp
+users.db
