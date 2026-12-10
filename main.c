@@ -706,6 +706,12 @@ read_file_base64 (const char *_Nonnull filename)
     return encoded;
 }
 
+/**
+ * Dump's the database (.db) into a sql file.
+ *
+ * @db_filename:  input file
+ * @sql_filename: out file
+ */
 static bool
 dump_sql (const char *_Nonnull db_filename, const char *_Nonnull sql_filename)
 {
@@ -779,6 +785,12 @@ err:
     return NULL;
 }
 
+/**
+ * Upload's the database sql file.
+ *
+ * @db:             current dick database instance
+ * @commit_message: the message to be used in the github commit
+ */
 static bool
 upload_database (struct dick_database_t *_Nonnull db,
                  const char *_Nonnull commit_message)
