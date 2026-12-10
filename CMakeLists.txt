@@ -6,15 +6,21 @@ project(dickbot
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_executable(dickbot
-    main.c
+add_library(sqlite3
+    STATIC
     sqlite3.c)
 
-target_include_directories(dickbot
-    PRIVATE
-    ./)
+add_library(cJSON
+    STATIC
+    cJSON.c)
+
+add_executable(dickbot
+    main.c)
+
+include_directories(./)
 
 target_link_libraries(dickbot
     PRIVATE
-    cjson
+    sqlite3
+    cJSON
     curl)
