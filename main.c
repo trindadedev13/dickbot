@@ -572,6 +572,14 @@ update_user (struct dickbot_t *_Nonnull bot, struct dick_user_t *_Nonnull user)
 #define strcontains(a, b) (strstr (a, b) != NULL)
 #define GROW_COOLDOWN (24 * 60 * 60)
 
+/**** STRINGS ****/
+#define STR_CANT_GET_INSERT_AT_DB "Can't insert nor get user in database"
+// params: size(%zu)
+#define STR_YOUR_DICK_SIZE "Your dick size is %zucm"
+// params: hours(%d), minutes(%d)
+#define STR_YOU_HAVE_TO_WAIT_1                                                \
+    "Hey you idiot you have to wait %d:%d until you can grow again!"
+
 /**
  * Process the commands.
  *
@@ -596,10 +604,8 @@ process_message (struct dickbot_t *_Nonnull bot,
 
         if (!get_or_insert_user (bot, &user))
         {
-            tg_send_message_raw (
-                &bot->api,
-                "Can't get insert you in or even get from database.",
-                message->chat_id, message->id);
+            tg_send_message_raw (&bot->api, STR_CANT_GET_INSERT_AT_DB,
+                                 message->chat_id, message->id);
             return false;
         }
 
@@ -609,8 +615,7 @@ process_message (struct dickbot_t *_Nonnull bot,
         if (user.last_grow == 0 || (elapsed >= GROW_COOLDOWN && elapsed >= 0))
         {
             user.size += 1;
-            snprintf (msg, sizeof msg, "Your dick size now is %zucm!",
-                      user.size);
+            snprintf (msg, sizeof msg, STR_YOUR_DICK_SIZE, user.size);
             tg_send_message_raw (&bot->api, msg, message->chat_id,
                                  message->id);
             user.last_grow = time (NULL);
@@ -621,10 +626,7 @@ process_message (struct dickbot_t *_Nonnull bot,
         int64_t remaining = GROW_COOLDOWN - elapsed;
         int hours = (int)(remaining / 3600);
         int minutes = (int)((remaining % 3600) / 60);
-        snprintf (msg, sizeof msg,
-                  "Hey you idiot you have to wait %d:%d until you can "
-                  "grow again!",
-                  hours, minutes);
+        snprintf (msg, sizeof msg, STR_YOU_HAVE_TO_WAIT_1, hours, minutes);
         tg_send_message_raw (&bot->api, msg, message->chat_id, message->id);
     }
 
