@@ -589,14 +589,30 @@ update_user (struct dickbot_t *_Nonnull bot, struct dick_user_t *_Nonnull user)
 #define strcontains(a, b) (strstr (a, b) != NULL)
 #define GROW_COOLDOWN (24 * 60 * 60)
 
-/**** STRINGS ****/
-#define STR_CANT_GET_INSERT_AT_DB "Can't insert nor get user in database"
-// params: size(PRId64)
-#define STR_YOUR_DICK_SIZE "Your dick size is %" PRId64 "cm"
-// params: hours(%d), minutes(%d)
-#define STR_YOU_HAVE_TO_WAIT_1                                                \
-    "Hey you idiot you have to wait %d:%d until you can grow again!"
+/**** START STRINGS ****/
+#define PTBR 1
 
+/** Portuguese (Gaucho) */
+#ifdef PTBR
+#    define STR_CANT_GET_INSERT_AT_DB                                         \
+        "Bah não deu pra pegar teu user e nem criar ele no banco de dados, " \
+        "-1000 aura"
+// params: size(PRId64)
+#    define STR_YOUR_DICK_SIZE "O Tamanho do teu Pau agora é %" PRId64 "cm"
+// params: hours(%d), minutes(%d)
+#    define STR_YOU_HAVE_TO_WAIT_1                                            \
+        "O seu merda, tu nasceu de 6 meses? Espera mais %d:%d ai"
+#else
+/** English */
+#    define STR_CANT_GET_INSERT_AT_DB "Can't insert nor get user in database"
+// params: size(PRId64)
+#    define STR_YOUR_DICK_SIZE "Your dick size is %" PRId64 "cm"
+// params: hours(%d), minutes(%d)
+#    define STR_YOU_HAVE_TO_WAIT_1                                            \
+        "Hey you idiot you have to wait %d:%d until you can grow again!"
+#endif
+
+/**** END STRINGS ****/
 /**
  * Process the commands.
  *
