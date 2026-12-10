@@ -3,4 +3,4 @@
 - [x] `/grow` command
 - [ ] `/rank` command
 - [ ] `/size` command
-- [ ] Persistent database using GitHub
+- [X] Persistent database using GitHub

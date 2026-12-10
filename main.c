@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,9 +13,8 @@
 #include <curl/curl.h>
 #include <sqlite3.h>
 
-#define FILENAME "users"
-#define SQL_FILENAME FILENAME ".sql"
-#define DB_FILENAME FILENAME ".db"
+// Indicates that the values returned must be free().
+#define _MustFree __attribute ((ownership_returns (malloc)))
 
 /**** TELEGRAM     API     ****/
 #define TELEGRAM_BASE_URL "https://api.telegram.org"
@@ -462,11 +462,18 @@ tg_parse_update (struct telegram_update_t *_Nonnull update,
 
 /**** END TELEGRAM API ****/
 
-/**** START BOT */
-struct dickbot_t
+/**** START DATABASE ****/
+
+struct dick_database_t
 {
-    struct telegram_api_t api;
-    sqlite3 *db;
+    sqlite3 *_Nonnull sqlite;    // sqlite3 database
+    char *_Nonnull db_filename;  // i.e.: users.db
+    char *_Nonnull sql_filename; // i.e.: users.sql
+
+    // github integration
+    CURL *_Nonnull curl;
+    char *_Nonnull github_token;  // github token for push
+    char github_sqlfile_url[512]; // @sql_file url in github api
 };
 
 // represents the user in database
@@ -477,30 +484,367 @@ struct dick_user_t
     int64_t last_grow;
 };
 
-// Creates the users table, in case it not exists
+/**
+ * Initialites the database instance.
+ *
+ * @db:           dick database instance to be initialized
+ * @db_filename:  .db file to be used
+ *
+ * NOTE : arguments below are for github integration
+ * @sql_filename:      .sql file to be used
+ * @github_token:      your github account with access to @github_repo_name
+ * @github_repo_owner: your username where the repository is located
+ * @github_repo_name:  repository name
+ */
 static bool
-init_db (struct dickbot_t *bot)
+init_db (struct dick_database_t *_Nonnull db, const char *_Nonnull db_filename,
+         const char *_Nonnull sql_filename, const char *_Nonnull github_token,
+         const char *_Nonnull github_repo_owner,
+         const char *_Nonnull github_repo_name)
 {
-    if (!bot)
+    if (!db || !db_filename || !sql_filename || !github_token
+        || !github_repo_owner || !github_repo_name)
         return false;
 
-    sqlite3_open (DB_FILENAME, &bot->db);
-    sqlite3_exec (bot->db,
+    db->db_filename = strdup (db_filename);
+    db->sql_filename = strdup (sql_filename);
+
+    sqlite3_open (db->db_filename, &db->sqlite);
+
+    char *error = NULL;
+    sqlite3_exec (db->sqlite,
                   "CREATE TABLE IF NOT EXISTS users("
                   "id        INTEGER PRIMARY KEY, "
                   "size      INTEGER NOT NULL DEFAULT 0,"
                   "last_grow INTEGER NOT NULL DEFAULT 0);",
-                  0, 0, 0);
+                  0, 0, &error);
+    if (error)
+    {
+        fprintf (stderr, "sqlite3 error: %s\n", error);
+        return false;
+    }
+
+    if (!(db->curl = curl_easy_init ()))
+    {
+        fprintf (stderr, "curl error: can't initialize CURL easy.\n");
+        return false;
+    }
+
+    db->github_token = strdup (github_token);
+    snprintf (db->github_sqlfile_url, sizeof db->github_sqlfile_url,
+              "https://api.github.com/repos/%s/%s/contents/%s",
+              github_repo_owner, github_repo_name, sql_filename);
+
     return true;
 }
 
-// Closes the sqlite3 db, and maybe more soon
+// Closes the database stuff
 static void
-deinit_db (struct dickbot_t *bot)
+deinit_db (struct dick_database_t *_Nonnull db)
 {
-    if (!bot)
+    if (!db)
         return;
-    sqlite3_close (bot->db);
+    if (db->sqlite)
+        sqlite3_close (db->sqlite);
+    if (db->db_filename)
+        free (db->db_filename);
+    if (db->sql_filename)
+        free (db->sql_filename);
+    if (db->curl)
+        curl_easy_cleanup (db->curl);
+    if (db->github_token)
+        free (db->github_token);
+}
+
+// curl stuff
+static size_t
+_write_file_callback (void *contents, size_t size, size_t nmemb, void *udata)
+{
+    return fwrite (contents, size, nmemb, udata);
+}
+
+/**
+ * Download's the database .sql from github
+ * and converts to .db
+ *
+ * @db: current dick database instance
+ */
+static bool
+download_db (struct dick_database_t *_Nonnull db)
+{
+    if (!db || !db->curl || !db->db_filename || !db->sql_filename
+        || !db->github_token)
+        return false;
+
+    FILE *sql_file = fopen (db->sql_filename, "w+");
+    if (!sql_file)
+    {
+        fprintf (stderr, "fopen(sql_file) error: %s\n", strerror (errno));
+        return false;
+    }
+
+    // auth header
+    char auth_h[256] = { 0 };
+    snprintf (auth_h, sizeof auth_h, "Authorization: Bearer %s",
+              db->github_token);
+
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append (headers, auth_h);
+    headers
+        = curl_slist_append (headers, "Accept: application/vnd.github.raw");
+    headers = curl_slist_append (headers, "User-Agent: DickBot");
+
+    curl_easy_setopt (db->curl, CURLOPT_URL, db->github_sqlfile_url);
+    curl_easy_setopt (db->curl, CURLOPT_WRITEFUNCTION, _write_file_callback);
+    curl_easy_setopt (db->curl, CURLOPT_WRITEDATA, sql_file);
+    curl_easy_setopt (db->curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt (db->curl, CURLOPT_USERAGENT, "DickBot");
+
+    CURLcode res;
+    res = curl_easy_perform (db->curl);
+
+    long res_code = 0;
+
+    curl_easy_getinfo (db->curl, CURLINFO_RESPONSE_CODE, &res_code);
+    fclose (sql_file);
+    curl_easy_reset (db->curl);
+    curl_slist_free_all (headers);
+
+    if (res_code != 200)
+    {
+        fprintf (stderr,
+                 "download error: could not download database, status: %ld.\n",
+                 res_code);
+        return false;
+    }
+    // .sql -> .db
+    char cmd[512] = { 0 };
+    snprintf (cmd, sizeof cmd, "rm -rf %s && sqlite3 %s < %s", db->db_filename,
+              db->db_filename, db->sql_filename);
+
+    sqlite3_close (db->sqlite);
+    db->sqlite = NULL;
+    int ok = (system (cmd) == 0);
+    sqlite3_open (db->db_filename, &db->sqlite);
+    return ok;
+}
+
+// totally not writted by me, just copy-paste from another code
+static char *_MustFree
+base64_encode (const unsigned char *_Nonnull data, size_t data_len)
+{
+    static const char encoding_table[]
+        = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    size_t encoded_len = 4 * ((data_len + 2) / 3);
+    char *encoded_data = malloc (encoded_len + 1);
+
+    for (size_t i = 0, j = 0; i < data_len;)
+    {
+        uint32_t octet_a = i < data_len ? data[i++] : 0;
+        uint32_t octet_b = i < data_len ? data[i++] : 0;
+        uint32_t octet_c = i < data_len ? data[i++] : 0;
+
+        uint32_t triple = (octet_a << 16) + (octet_b << 8) + octet_c;
+
+        encoded_data[j++] = encoding_table[(triple >> 18) & 0x3F];
+        encoded_data[j++] = encoding_table[(triple >> 12) & 0x3F];
+        encoded_data[j++] = encoding_table[(triple >> 6) & 0x3F];
+        encoded_data[j++] = encoding_table[triple & 0x3F];
+    }
+
+    for (size_t i = 0; i < (3 - data_len % 3) % 3; i++)
+        encoded_data[encoded_len - 1 - i] = '=';
+    encoded_data[encoded_len] = '\0';
+
+    return encoded_data;
+}
+
+/**
+ * Read's the file bytes and encodes to base64.
+ *
+ * @filename: the file to be read.
+ * @returns: encoded data, must be freed.
+ */
+static char *_MustFree
+read_file_base64 (const char *_Nonnull filename)
+{
+    if (!filename)
+        return NULL;
+
+    FILE *file = fopen (filename, "r+");
+    if (!file)
+    {
+        fprintf (stderr, "fopen(%s) error: %s\n", filename, strerror (errno));
+        return NULL;
+    }
+
+    fseek (file, 0, SEEK_END);
+    size_t len = ftell (file);
+    rewind (file);
+
+    char *buf = malloc (len);
+    if (!buf)
+    {
+        fprintf (stderr, "malloc error: %s\n", strerror (errno));
+        fclose (file);
+        return NULL;
+    }
+
+    if (fread (buf, 1, len, file) <= 0)
+    {
+        fprintf (stderr, "fread(%s) error: %s\n", filename, strerror (errno));
+        fclose (file);
+        free (buf);
+        return NULL;
+    }
+
+    fclose (file);
+
+    char *encoded = base64_encode ((const unsigned char *)buf, len);
+    free (buf);
+    return encoded;
+}
+
+static bool
+dump_sql (const char *_Nonnull db_filename, const char *_Nonnull sql_filename)
+{
+    if (!db_filename || !sql_filename)
+        return false;
+
+    char cmd[256] = { 0 };
+    snprintf (cmd, sizeof cmd, "sqlite3 %s .dump > %s", db_filename,
+              sql_filename);
+
+    return (system (cmd) == 0);
+}
+
+/**
+ * Get's the sha of .sql file of database from github.
+ *
+ * @db: current dick database instance
+ *
+ * @returns the sha, must be freed
+ */
+static char *_MustFree
+get_sql_file_sha (struct dick_database_t *_Nonnull db)
+{
+    if (!db || !db->curl || !db->db_filename || !db->sql_filename
+        || !db->github_token)
+        return false;
+
+    // auth header
+    char auth_h[256] = { 0 };
+    snprintf (auth_h, sizeof auth_h, "Authorization: Bearer %s",
+              db->github_token);
+
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append (headers, auth_h);
+    headers = curl_slist_append (headers, "User-Agent: DickBot");
+
+    struct buffer_t response = { 0 };
+    curl_easy_setopt (db->curl, CURLOPT_URL, db->github_sqlfile_url);
+    curl_easy_setopt (db->curl, CURLOPT_WRITEFUNCTION, _write_callback);
+    curl_easy_setopt (db->curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt (db->curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt (db->curl, CURLOPT_USERAGENT, "DickBot");
+    CURLcode res;
+    res = curl_easy_perform (db->curl);
+    long res_code = 0;
+    curl_easy_getinfo (db->curl, CURLINFO_RESPONSE_CODE, &res_code);
+    curl_easy_reset (db->curl);
+    curl_slist_free_all (headers);
+
+    struct cJSON *json = cJSON_Parse (response.data);
+    if (!json)
+    {
+        fprintf (stderr, "cJSON error: failed to parse response.\n");
+        free (response.data);
+        goto err;
+    }
+
+    struct cJSON *sha_item = cJSON_GetObjectItemCaseSensitive (json, "sha");
+    if (!sha_item)
+    {
+        fprintf (stderr, "cJSON error: no field 'sha' in json response.\n");
+        goto err;
+    }
+
+    return strdup (cJSON_GetStringValue (sha_item));
+err:
+    if (json)
+        cJSON_Delete (json);
+    if (response.data)
+        free (response.data);
+    return NULL;
+}
+
+static bool
+upload_database (struct dick_database_t *_Nonnull db,
+                 const char *_Nonnull commit_message)
+{
+    if (!db || !db->db_filename || !db->sql_filename || !db->github_token)
+        return false;
+
+    if (!dump_sql (db->db_filename, db->sql_filename))
+    {
+        fprintf (stderr, "error: failed to dump sql.\n");
+        return false;
+    }
+
+    char *content = read_file_base64 (db->sql_filename);
+    if (!content)
+    {
+        fprintf (stderr, "error: failed to read sql file.\n");
+        return false;
+    }
+
+    char *sha = get_sql_file_sha (db);
+    if (!sha)
+    {
+        fprintf (stderr, "error: failed to get sql file sha.\n");
+        free (content);
+        return false;
+    }
+
+    struct cJSON *fields = cJSON_CreateObject ();
+    cJSON_AddStringToObject (fields, "message", commit_message);
+    cJSON_AddStringToObject (fields, "content", content);
+    cJSON_AddStringToObject (fields, "sha", sha);
+
+    char *fields_str = cJSON_PrintUnformatted (fields);
+
+    char auth_h[256] = { 0 };
+    snprintf (auth_h, sizeof auth_h, "Authorization: Bearer %s",
+              db->github_token);
+
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append (headers, auth_h);
+    headers = curl_slist_append (headers, "User-Agent: DickBot");
+    headers = curl_slist_append (headers, "Content-Type: application/json");
+
+    struct buffer_t response = { 0 };
+    curl_easy_setopt (db->curl, CURLOPT_URL, db->github_sqlfile_url);
+    curl_easy_setopt (db->curl, CURLOPT_CUSTOMREQUEST, "PUT");
+    curl_easy_setopt (db->curl, CURLOPT_POSTFIELDS, fields_str);
+    curl_easy_setopt (db->curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt (db->curl, CURLOPT_WRITEFUNCTION, _write_callback);
+    curl_easy_setopt (db->curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt (db->curl, CURLOPT_USERAGENT, "DickBot");
+
+    CURLcode res;
+    res = curl_easy_perform (db->curl);
+
+    long res_code = 0;
+    curl_easy_getinfo (db->curl, CURLINFO_RESPONSE_CODE, &res_code);
+    curl_easy_reset (db->curl);
+    curl_slist_free_all (headers);
+
+    free (response.data);
+    free (content);
+    cJSON_free (fields_str);
+    cJSON_Delete (fields);
+    return (res == CURLE_OK && (res_code == 200 || res_code == 201));
 }
 
 /**
@@ -513,9 +857,13 @@ deinit_db (struct dickbot_t *bot)
             will be in user placed here.
   */
 static bool
-get_or_insert_user (struct dickbot_t *_Nonnull bot,
+get_or_insert_user (struct dick_database_t *_Nonnull db,
                     struct dick_user_t *_Nonnull user)
 {
+    // before operating the sql, we download latest from github
+    if (!download_db (db))
+        return false;
+
     sqlite3_stmt *stmt = NULL;
 
     // insert
@@ -523,8 +871,11 @@ get_or_insert_user (struct dickbot_t *_Nonnull bot,
                       "VALUES (?,?,?) "
                       "ON CONFLICT (id) DO NOTHING;";
 
-    if (sqlite3_prepare_v2 (bot->db, sql, -1, &stmt, 0) != SQLITE_OK)
+    if (sqlite3_prepare_v2 (db->sqlite, sql, -1, &stmt, 0) != SQLITE_OK)
+    {
+        fprintf (stderr, "sqlite3 error: %s\n", sqlite3_errmsg (db->sqlite));
         return false;
+    }
 
     // bind the VALUES(id, size, last_grow)
     sqlite3_bind_int64 (stmt, 1, user->id);
@@ -533,6 +884,7 @@ get_or_insert_user (struct dickbot_t *_Nonnull bot,
     // execute
     if (sqlite3_step (stmt) != SQLITE_DONE)
     {
+        fprintf (stderr, "sqlite3 error: %s\n", sqlite3_errmsg (db->sqlite));
         sqlite3_finalize (stmt);
         return false;
     }
@@ -541,14 +893,18 @@ get_or_insert_user (struct dickbot_t *_Nonnull bot,
 
     // get user by id
     sql = "SELECT id, size, last_grow FROM users WHERE id = ?;";
-    if (sqlite3_prepare_v2 (bot->db, sql, -1, &stmt, 0) != SQLITE_OK)
+    if (sqlite3_prepare_v2 (db->sqlite, sql, -1, &stmt, 0) != SQLITE_OK)
+    {
+        fprintf (stderr, "sqlite3 error: %s\n", sqlite3_errmsg (db->sqlite));
         return false;
+    }
 
     // bind the "WHERE is = user.id"
     sqlite3_bind_int64 (stmt, 1, user->id);
     // execute
     if (sqlite3_step (stmt) != SQLITE_ROW)
     {
+        fprintf (stderr, "sqlite3 error: %s\n", sqlite3_errmsg (db->sqlite));
         sqlite3_finalize (stmt);
         return false;
     }
@@ -558,6 +914,14 @@ get_or_insert_user (struct dickbot_t *_Nonnull bot,
     user->size = sqlite3_column_int64 (stmt, 1);
     user->last_grow = sqlite3_column_int64 (stmt, 2);
     sqlite3_finalize (stmt);
+
+    // commit changes
+    char commit[256] = { 0 };
+    snprintf (commit, sizeof commit, "db(users.sql): add user %" PRId64,
+              user->id);
+    if (!upload_database (db, commit))
+        return -1;
+
     return true;
 }
 
@@ -567,24 +931,52 @@ get_or_insert_user (struct dickbot_t *_Nonnull bot,
  * @user: the user values to be changed, NOTE: id will not be changed.
  */
 static bool
-update_user (struct dickbot_t *_Nonnull bot, struct dick_user_t *_Nonnull user)
+update_user (struct dick_database_t *_Nonnull db,
+             struct dick_user_t *_Nonnull user)
 {
+    // before operating the sql, we download latest from github
+    if (!download_db (db))
+        return false;
+
     sqlite3_stmt *stmt = NULL;
     const char *sql = "UPDATE users "
                       "SET size = ?, last_grow = ? "
                       "WHERE id = ?;";
 
-    if (sqlite3_prepare_v2 (bot->db, sql, -1, &stmt, 0) != SQLITE_OK)
+    if (sqlite3_prepare_v2 (db->sqlite, sql, -1, &stmt, 0) != SQLITE_OK)
+    {
+        fprintf (stderr, "sqlite3 error: %s\n", sqlite3_errmsg (db->sqlite));
         return false;
+    }
 
     sqlite3_bind_int64 (stmt, 1, user->size);
     sqlite3_bind_int64 (stmt, 2, user->last_grow);
     /** WHERE  */
     sqlite3_bind_int64 (stmt, 3, user->id);
     bool success = sqlite3_step (stmt) == SQLITE_DONE;
+    if (!success)
+    {
+        fprintf (stderr, "sqlite3 error: %s\n", sqlite3_errmsg (db->sqlite));
+    }
     sqlite3_finalize (stmt);
+
+    // commit changes
+    char commit[256] = { 0 };
+    snprintf (commit, sizeof commit, "db(users.sql): updated user %" PRId64,
+              user->id);
+    if (!upload_database (db, commit))
+        return -1;
     return success;
 }
+
+/**** END DATABASE ***/
+
+/**** START BOT ****/
+struct dickbot_t
+{
+    struct telegram_api_t api;
+    struct dick_database_t db;
+};
 
 #define strcontains(a, b) (strstr (a, b) != NULL)
 #define GROW_COOLDOWN (24 * 60 * 60)
@@ -595,7 +987,7 @@ update_user (struct dickbot_t *_Nonnull bot, struct dick_user_t *_Nonnull user)
 /** Portuguese (Gaucho) */
 #ifdef PTBR
 #    define STR_CANT_GET_INSERT_AT_DB                                         \
-        "Bah não deu pra pegar teu user e nem criar ele no banco de dados, " \
+        "Bah não deu pra pegar teu user e nem criar ele no banco de dados, "  \
         "-1000 aura"
 // params: size(PRId64)
 #    define STR_YOUR_DICK_SIZE "O Tamanho do teu Pau agora é %" PRId64 "cm"
@@ -635,7 +1027,7 @@ process_message (struct dickbot_t *_Nonnull bot,
         struct dick_user_t user
             = { .id = tg_user->id, .size = 0, .last_grow = 0 };
 
-        if (!get_or_insert_user (bot, &user))
+        if (!get_or_insert_user (&bot->db, &user))
         {
             tg_send_message_raw (&bot->api, STR_CANT_GET_INSERT_AT_DB,
                                  message->chat_id, message->id);
@@ -652,7 +1044,7 @@ process_message (struct dickbot_t *_Nonnull bot,
             tg_send_message_raw (&bot->api, msg, message->chat_id,
                                  message->id);
             user.last_grow = time (NULL);
-            return update_user (bot, &user);
+            return update_user (&bot->db, &user);
         }
 
         /** if cooldown not passed yet */
@@ -666,9 +1058,19 @@ process_message (struct dickbot_t *_Nonnull bot,
     return true;
 }
 
+#define FILENAME "db/users"
+#define DB_FILENAME FILENAME ".db"
+#define SQL_FILENAME FILENAME ".sql"
 int
 main (void)
 {
+    char *github_token = getenv ("DICKBOT_GITHUB_TOKEN");
+    if (!github_token)
+    {
+        fprintf (stderr, "error: DICKBOT_GITHUB_TOKEN is not provided.\n");
+        return -1;
+    }
+
     char *bot_token = getenv ("DICKBOT_TOKEN");
     if (!bot_token)
     {
@@ -676,10 +1078,24 @@ main (void)
         return -1;
     }
 
-    struct dickbot_t bot = { 0 };
+    char *repo_owner = getenv ("DICKBOT_REPO_OWNER");
+    if (!repo_owner)
+    {
+        fprintf (stderr, "error: DICKBOT_REPO_OWNER is not provided.\n");
+        return -1;
+    }
 
+    char *repo_name = getenv ("DICKBOT_REPO_NAME");
+    if (!repo_name)
+    {
+        fprintf (stderr, "error: DICKBOT_REPO_NAME is not provided.\n");
+        return -1;
+    }
+
+    struct dickbot_t bot = { 0 };
     int status = 0;
-    if (!init_db (&bot))
+    if (!init_db (&bot.db, DB_FILENAME, SQL_FILENAME, github_token, repo_owner,
+                  repo_name))
     {
         fprintf (stderr, "error: failed to init Database.\n");
         status = -1;
@@ -716,7 +1132,7 @@ main (void)
 
 end:
     deinit_telegram_api (&bot.api);
-    deinit_db (&bot);
+    deinit_db (&bot.db);
     return status;
 }
 /**** END BOT ****/

@@ -1,0 +1,8 @@
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE users(
+    id        INTEGER PRIMARY KEY,
+    size      INTEGER NOT NULL DEFAULT 0,
+    last_grow INTEGER NOT NULL DEFAULT 0
+);
+COMMIT;
