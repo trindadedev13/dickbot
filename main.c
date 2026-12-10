@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -105,6 +106,9 @@ init_telegram_api (struct telegram_api_t *api, const char *token)
 static bool
 deinit_telegram_api (struct telegram_api_t *api)
 {
+    if (!api || !api->token || !api->curl)
+        return false;
+
     curl_easy_cleanup (api->curl);
     free (api->token);
     api->curl = NULL;
@@ -301,6 +305,9 @@ tg_send_message_raw (struct telegram_api_t *_Nonnull api,
                      const char *_Nonnull text, int64_t chat_id,
                      int64_t reply_id)
 {
+    if (!api || !text || chat_id == 0)
+        return false;
+
     struct cJSON *params = cJSON_CreateObject ();
     cJSON_AddStringToObject (params, "text", text);
     cJSON_AddNumberToObject (params, "chat_id", chat_id);
@@ -369,6 +376,7 @@ tg_parse_message (struct telegram_message_t *_Nonnull message,
 {
     if (!message || !message_item)
         return false;
+
     message->data = message_item;
 
     struct cJSON *msg_id_item
@@ -431,6 +439,9 @@ static bool
 tg_parse_update (struct telegram_update_t *_Nonnull update,
                  struct cJSON *_Nonnull update_item)
 {
+    if (!update || !update_item)
+        return false;
+
     update->data = update_item;
     update->message = NULL;
 
@@ -467,9 +478,12 @@ struct dick_user_t
 };
 
 // Creates the users table, in case it not exists
-static void
+static bool
 init_db (struct dickbot_t *bot)
 {
+    if (!bot)
+        return false;
+
     sqlite3_open (DB_FILENAME, &bot->db);
     sqlite3_exec (bot->db,
                   "CREATE TABLE IF NOT EXISTS users("
@@ -477,12 +491,15 @@ init_db (struct dickbot_t *bot)
                   "size      INTEGER NOT NULL DEFAULT 0,"
                   "last_grow INTEGER NOT NULL DEFAULT 0);",
                   0, 0, 0);
+    return true;
 }
 
 // Closes the sqlite3 db, and maybe more soon
 static void
 deinit_db (struct dickbot_t *bot)
 {
+    if (!bot)
+        return;
     sqlite3_close (bot->db);
 }
 
@@ -574,8 +591,8 @@ update_user (struct dickbot_t *_Nonnull bot, struct dick_user_t *_Nonnull user)
 
 /**** STRINGS ****/
 #define STR_CANT_GET_INSERT_AT_DB "Can't insert nor get user in database"
-// params: size(%zu)
-#define STR_YOUR_DICK_SIZE "Your dick size is %zucm"
+// params: size(PRId64)
+#define STR_YOUR_DICK_SIZE "Your dick size is %" PRId64 "cm"
 // params: hours(%d), minutes(%d)
 #define STR_YOU_HAVE_TO_WAIT_1                                                \
     "Hey you idiot you have to wait %d:%d until you can grow again!"
@@ -638,11 +655,27 @@ main (void)
 {
     char *bot_token = getenv ("DICKBOT_TOKEN");
     if (!bot_token)
+    {
+        fprintf (stderr, "error: DICKBOT_TOKEN is not provided.\n");
         return -1;
+    }
 
     struct dickbot_t bot = { 0 };
-    init_db (&bot);
-    init_telegram_api (&bot.api, bot_token);
+
+    int status = 0;
+    if (!init_db (&bot))
+    {
+        fprintf (stderr, "error: failed to init Database.\n");
+        status = -1;
+        goto end;
+    }
+
+    if (!init_telegram_api (&bot.api, bot_token))
+    {
+        fprintf (stderr, "error: failed to init telegram api.\n");
+        status = -1;
+        goto end;
+    }
 
     int64_t offset = 0;
     while (1)
@@ -656,13 +689,18 @@ main (void)
                 break;
             offset = update.id + 1;
 
-            if (update.message)
-                process_message (&bot, update.message);
+            if (!update.message)
+                continue;
+
+            // this may return false only when the message text or from is null
+            process_message (&bot, update.message);
         }
         sleep (2);
     }
+
+end:
     deinit_telegram_api (&bot.api);
     deinit_db (&bot);
-    return 0;
+    return status;
 }
 /**** END BOT ****/
